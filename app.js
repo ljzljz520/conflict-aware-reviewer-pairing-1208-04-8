@@ -44,7 +44,9 @@
       '校验标准：禁配组合（同组两两）' + pairs.blocked.length + ' 对，从不入席；' +
       '允许组合 ' + pairs.allowed.length + ' 对，公开样例参考占比 = 1/' + pairs.allowed.length + ' ≈ ' + ref + '%（均匀分布），' +
       '每对偏差 ≤ ±' + BD.TOLERANCE_PP + ' 个百分点；两个入口各回放 ' + BD.REPLAY_ROUNDS / 10000 + ' 万轮；' +
-      '三核并行，整批限 ' + BD.BATCH_LIMIT_MS / 1000 + ' 秒；同一案号结果可复现。';
+      '三核并行，整批限 ' + BD.BATCH_LIMIT_MS / 1000 + ' 秒；同一案号结果可复现。' +
+      '异议转交：回避关系决定分件机会，回放一万次匿名转交，同等资格者收件率距封存参照 <1 个百分点；调换评审席号不产生偏向；' +
+      '新增有效回避的组合收件数归零；四人交错二万次，确认正确收件视图 P95 <85 毫秒，已签旧件可核回原样。';
   }
 
   /* ---------- 三核并行 ---------- */
@@ -692,6 +694,329 @@
     }
   }
 
+  /* ---------- 异议材料转交 ---------- */
+
+  var LS_DESK = 'blinddraw.objection.v1';
+  var desk = loadDesk();
+  var fwdCase = '案(2026)异议第001号';
+  var fwdTab = 'caseFile';   // 证词来源：案卷 / 评委收件箱
+  var fwdSrcJudge = 0;
+  var fwdPicked = {};        // itemId → 证词
+  var fwdRecips = {};        // 评委序号 → true
+  var fwdInboxJudge = 0;
+  var fwdItemsCache = [];
+  var fwdFlash = null;
+
+  function loadDesk() {
+    try {
+      var raw = localStorage.getItem(LS_DESK);
+      if (raw) {
+        var d = JSON.parse(raw);
+        if (d && Array.isArray(d.docs) && Array.isArray(d.inbox) && d.recusals) return d;
+      }
+    } catch (e) { /* 忽略损坏的本地台账 */ }
+    return BD.createDesk();
+  }
+
+  function saveDesk() {
+    localStorage.setItem(LS_DESK, JSON.stringify(desk));
+  }
+
+  function fwdEligibleList() { return BD.eligibleJudges(desk.recusals, fwdCase); }
+
+  function judgeTag(k) { return esc(judgeLabel(config.judges[k])); }
+
+  function renderForward() {
+    var view = document.getElementById('view');
+    view.innerHTML =
+      '<h2>异议材料转交</h2>' +
+      '<p class="muted">申诉专员从案卷或评委收件箱挑选第三方证词，预览收件人可见的声音、署名与附件后签发；两处入口均遵守本案回避关系，转交人选由回避关系下的分件机会决定。</p>' +
+      '<div class="panel"><h3>本案回避关系</h3>' +
+      '<div class="row"><label>案号 <input type="text" id="fwdCaseIn" class="case-id" value="' + esc(fwdCase) + '"></label>' +
+      '<span id="fwdEligNote" class="muted"></span></div>' +
+      '<p class="muted" style="margin:8px 0 6px">点击评委：新增有效回避 / 解除回避。新增有效回避后该组合收件数必须归零；解除回避的评委只能列入新签。</p>' +
+      '<div id="recusalChips" class="chips"></div>' +
+      '<div id="recusalLog" style="margin-top:8px"></div></div>' +
+      '<div class="panel"><h3>匿名转交回放（一万次）</h3>' +
+      '<div class="row"><button id="btnFwdReplay">回放一万次</button>' +
+      '<button id="btnSeatSwap" class="ghost">调换评审席号复测</button>' +
+      '<span class="muted">同等资格者收件率距封存参照须小于 1 个百分点</span></div>' +
+      '<div id="fwdReplayOut"></div></div>' +
+      '<div class="panel"><h3>申诉专员签发</h3>' +
+      '<div class="row"><span class="muted">证词来源</span>' +
+      '<button type="button" class="chip" id="tabCaseFile">案卷</button>' +
+      '<button type="button" class="chip" id="tabInbox">评委收件箱</button>' +
+      '<span id="srcJudgeWrap"></span></div>' +
+      '<div id="itemList" style="margin-top:8px"></div>' +
+      '<h3>收件人可见预览（声音 · 署名 · 附件）</h3><div id="fwdPreview"></div>' +
+      '<h3>转交人选</h3><div id="recipChips" class="chips"></div>' +
+      '<div class="row" style="margin-top:10px"><button id="btnSign">签发</button><span id="signMsg"></span></div></div>' +
+      '<div class="panel"><h3>评委收件箱与核回</h3>' +
+      '<div id="inboxJudgeChips" class="chips"></div>' +
+      '<div id="inboxList" style="margin-top:10px"></div></div>';
+
+    document.getElementById('fwdCaseIn').onchange = function () {
+      var v = this.value.trim();
+      if (v && v !== fwdCase) {
+        fwdCase = v;
+        fwdPicked = {};
+        fwdRecips = {};
+        renderForward();
+      }
+    };
+    document.getElementById('tabCaseFile').onclick = function () { fwdTab = 'caseFile'; fwdPicked = {}; renderForward(); };
+    document.getElementById('tabInbox').onclick = function () { fwdTab = 'inbox'; fwdPicked = {}; renderForward(); };
+    document.getElementById('btnFwdReplay').onclick = runFwdReplay;
+    document.getElementById('btnSeatSwap').onclick = runSeatSwap;
+    document.getElementById('btnSign').onclick = doSign;
+
+    renderRecusalPanel();
+    renderSourcePanel();
+    renderPreview();
+    renderRecipChips();
+    renderInboxPanel();
+    if (fwdFlash) {
+      var msg = document.getElementById('signMsg');
+      msg.textContent = fwdFlash.text;
+      msg.style.color = fwdFlash.ok ? 'var(--ok)' : 'var(--bad)';
+      fwdFlash = null;
+    }
+  }
+
+  function renderRecusalPanel() {
+    var eligible = fwdEligibleList();
+    document.getElementById('fwdEligNote').textContent =
+      '可收件 ' + eligible.length + ' 人 · 封存参照每人 ≈ ' + (eligible.length ? (100 / eligible.length).toFixed(4) : '0') + '%';
+    var chips = '';
+    for (var k = 0; k < BD.JUDGE_COUNT; k++) {
+      var recused = eligible.indexOf(k) === -1;
+      chips += '<button type="button" class="chip' + (recused ? ' off' : '') + '" data-k="' + k + '">' +
+        judgeTag(k) + (recused ? ' ·回避' : '') + '</button>';
+    }
+    var host = document.getElementById('recusalChips');
+    host.innerHTML = chips;
+    Array.prototype.forEach.call(host.querySelectorAll('.chip'), function (chip) {
+      chip.onclick = function () {
+        var k = parseInt(chip.getAttribute('data-k'), 10);
+        if (fwdEligibleList().indexOf(k) === -1) BD.liftRecusal(desk, fwdCase, k);
+        else BD.addRecusal(desk, fwdCase, k);
+        saveDesk();
+        renderForward();
+      };
+    });
+    var log = desk.recusalLog.filter(function (e) { return e.caseId === fwdCase; }).slice(-5);
+    document.getElementById('recusalLog').innerHTML = log.length
+      ? '<span class="muted">最近回避变动：</span>' + log.map(function (e) {
+          return '<span class="tag">#' + e.tick + ' ' + (e.action === 'add' ? '新增有效回避' : '解除回避') + ' ' + judgeTag(e.judge) + '</span>';
+        }).join(' ')
+      : '<span class="muted">本案尚无回避变动记录。</span>';
+  }
+
+  function renderSourcePanel() {
+    document.getElementById('tabCaseFile').classList.toggle('sel', fwdTab === 'caseFile');
+    document.getElementById('tabInbox').classList.toggle('sel', fwdTab === 'inbox');
+    var wrap = document.getElementById('srcJudgeWrap');
+    var listHost = document.getElementById('itemList');
+    if (fwdTab === 'caseFile') {
+      wrap.innerHTML = '';
+      fwdItemsCache = BD.caseFileItems(fwdCase);
+    } else {
+      var eligible = fwdEligibleList();
+      if (eligible.length && eligible.indexOf(fwdSrcJudge) === -1) fwdSrcJudge = eligible[0];
+      var opts = '';
+      for (var k = 0; k < BD.JUDGE_COUNT; k++) {
+        var ok = eligible.indexOf(k) !== -1;
+        opts += '<option value="' + k + '"' + (k === fwdSrcJudge ? ' selected' : '') + (ok ? '' : ' disabled') + '>' +
+          judgeTag(k) + (ok ? '' : '（回避，入口关闭）') + '</option>';
+      }
+      wrap.innerHTML = '<span class="muted">收件箱所属评委</span><select id="srcJudgeSel">' + opts + '</select>';
+      document.getElementById('srcJudgeSel').onchange = function () {
+        fwdSrcJudge = parseInt(this.value, 10);
+        fwdPicked = {};
+        renderForward();
+      };
+      fwdItemsCache = BD.inboxItems(desk, fwdCase, fwdSrcJudge);
+    }
+    if (!fwdItemsCache.length) {
+      listHost.innerHTML = fwdTab === 'inbox'
+        ? '<p class="muted">该评委收件箱暂无第三方证词；若评委与本案存在回避关系，此入口关闭。</p>'
+        : '<p class="muted">本案卷暂无第三方证词。</p>';
+      return;
+    }
+    var html = '';
+    fwdItemsCache.forEach(function (it, idx) {
+      html += '<label class="view-item" style="display:block;cursor:pointer">' +
+        '<input type="checkbox" data-i="' + idx + '"' + (fwdPicked[it.id] ? ' checked' : '') + '> ' +
+        '<b>声音</b> ' + esc(it.voice) + ' · <b>署名</b> ' + esc(it.signature) +
+        ' · <b>附件</b> ' + esc(it.attachments.join('、')) +
+        ' <span class="tag">' + (it.origin === 'caseFile' ? '案卷' : '收件箱·' + judgeTag(it.originJudge)) + '</span></label>';
+    });
+    listHost.innerHTML = html;
+    Array.prototype.forEach.call(listHost.querySelectorAll('input[type=checkbox]'), function (box) {
+      box.onchange = function () {
+        var it = fwdItemsCache[parseInt(box.getAttribute('data-i'), 10)];
+        if (box.checked) fwdPicked[it.id] = it;
+        else delete fwdPicked[it.id];
+        renderPreview();
+      };
+    });
+  }
+
+  function renderPreview() {
+    var host = document.getElementById('fwdPreview');
+    if (!host) return;
+    var items = fwdItemsCache.filter(function (it) { return fwdPicked[it.id]; });
+    if (!items.length) {
+      host.innerHTML = '<p class="muted">尚未挑选证词。签发前请在此核对收件人可见的声音、署名与附件。</p>';
+      return;
+    }
+    host.innerHTML = items.map(function (it) {
+      return '<div class="view-item"><b>声音</b> ' + esc(it.voice) + '<br><b>署名</b> ' + esc(it.signature) +
+        '<br><b>附件</b> ' + it.attachments.map(function (a) { return '<span class="att">' + esc(a) + '</span>'; }).join('') + '</div>';
+    }).join('');
+  }
+
+  function renderRecipChips() {
+    var eligible = fwdEligibleList();
+    var html = '';
+    for (var k = 0; k < BD.JUDGE_COUNT; k++) {
+      var ok = eligible.indexOf(k) !== -1;
+      html += '<button type="button" class="chip' + (ok ? (fwdRecips[k] ? ' sel' : '') : ' off') + '" data-k="' + k + '"' + (ok ? '' : ' disabled') + '>' +
+        judgeTag(k) + (ok ? '' : ' ·回避') + '</button>';
+    }
+    var host = document.getElementById('recipChips');
+    host.innerHTML = html;
+    Array.prototype.forEach.call(host.querySelectorAll('.chip:not(.off)'), function (chip) {
+      chip.onclick = function () {
+        var k = parseInt(chip.getAttribute('data-k'), 10);
+        if (fwdRecips[k]) delete fwdRecips[k];
+        else fwdRecips[k] = true;
+        renderRecipChips();
+      };
+    });
+  }
+
+  function doSign() {
+    var items = fwdItemsCache.filter(function (it) { return fwdPicked[it.id]; });
+    var recips = [];
+    for (var k in fwdRecips) if (fwdRecips[k]) recips.push(parseInt(k, 10));
+    var res = BD.signForward(desk, '申诉专员', fwdCase, items, recips);
+    if (!res.ok) {
+      fwdFlash = { ok: false, text: '签发失败：' + res.message };
+    } else {
+      saveDesk();
+      fwdPicked = {};
+      fwdRecips = {};
+      fwdFlash = { ok: true, text: '已签发 D' + ('00000' + res.doc.id).slice(-5) + ' · 内容指纹 ' + res.doc.hash + ' · 收件 ' + res.doc.recipients.length + ' 人' };
+    }
+    renderForward();
+  }
+
+  function fwdReplayTable(label, counts, a) {
+    var html = '<div class="banner ' + (a.pass ? 'ok' : 'bad') + '"><b>' + esc(label) + (a.pass ? '：校验通过' : '：校验未通过') + '</b>——同等资格者收件率距封存参照最大偏差 ' +
+      a.maxDev.toFixed(4) + ' pp（须 <1pp）；回避者收件 ' + a.recusedReceived + ' 次（须为 0）。</div>';
+    var rows = '';
+    for (var k = 0; k < BD.JUDGE_COUNT; k++) {
+      var pct = (counts[k] / BD.FWD_REPLAY_ROUNDS) * 100;
+      var ref = a.ref[k];
+      if (ref === 0) {
+        rows += '<tr class="blocked-row"><td class="l">' + judgeTag(k) + ' <span class="tag">回避</span></td>' +
+          '<td>' + counts[k].toLocaleString() + '</td><td>—</td><td>0%</td><td>—</td>' +
+          '<td style="color:' + (counts[k] === 0 ? 'var(--ok)' : 'var(--bad)') + '">' + (counts[k] === 0 ? '✓ 零收件' : '✗ 有收件') + '</td></tr>';
+      } else {
+        var dev = pct - ref;
+        var ok = Math.abs(dev) < BD.FWD_TOLERANCE_PP;
+        rows += '<tr><td class="l">' + judgeTag(k) + '</td><td>' + counts[k].toLocaleString() + '</td>' +
+          '<td>' + pct.toFixed(3) + '%</td><td>' + ref.toFixed(3) + '%</td>' +
+          '<td>' + (dev >= 0 ? '+' : '') + dev.toFixed(3) + '</td>' +
+          '<td style="color:' + (ok ? 'var(--ok)' : 'var(--bad)') + '">' + (ok ? '✓' : '✗') + '</td></tr>';
+      }
+    }
+    return html + '<div class="scroll"><table class="grid"><thead><tr><th class="l">评委</th><th>收件数</th><th>收件率</th><th>封存参照</th><th>偏差(pp)</th><th>判定</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
+  }
+
+  function runFwdReplay() {
+    var eligible = fwdEligibleList();
+    var out = document.getElementById('fwdReplayOut');
+    if (!eligible.length) {
+      out.innerHTML = '<div class="banner bad">本案全员回避，不存在可分件的评委。</div>';
+      return;
+    }
+    var counts = BD.runForwardReplay('fwdreplay:' + fwdCase, BD.FWD_REPLAY_ROUNDS, eligible);
+    var a = BD.assessForward(counts, BD.FWD_REPLAY_ROUNDS, desk.recusals, fwdCase);
+    out.innerHTML = fwdReplayTable('回放一万次', counts, a);
+  }
+
+  function runSeatSwap() {
+    var eligible = fwdEligibleList();
+    var out = document.getElementById('fwdReplayOut');
+    if (!eligible.length) {
+      out.innerHTML = '<div class="banner bad">本案全员回避，不存在可分件的评委。</div>';
+      return;
+    }
+    var seed = 'fwdreplay:' + fwdCase;
+    var c0 = BD.runForwardReplay(seed, BD.FWD_REPLAY_ROUNDS, eligible);
+    var a0 = BD.assessForward(c0, BD.FWD_REPLAY_ROUNDS, desk.recusals, fwdCase);
+    var perm = [];
+    for (var i = 0; i < BD.JUDGE_COUNT; i++) perm.push(i);
+    var rng = BD.rngFor('seat:' + fwdCase);
+    for (var k = perm.length - 1; k > 0; k--) {
+      var m = Math.floor(rng() * (k + 1));
+      var t = perm[k]; perm[k] = perm[m]; perm[m] = t;
+    }
+    var recP = BD.permuteRecusals(desk.recusals, perm);
+    var c1 = BD.runForwardReplay(seed, BD.FWD_REPLAY_ROUNDS, BD.eligibleJudges(recP, fwdCase));
+    var a1 = BD.assessForward(c1, BD.FWD_REPLAY_ROUNDS, recP, fwdCase);
+    var maxSwap = 0;
+    for (var j = 0; j < BD.JUDGE_COUNT; j++) {
+      var d = Math.abs(c1[perm.indexOf(j)] - c0[j]) / BD.FWD_REPLAY_ROUNDS * 100;
+      if (d > maxSwap) maxSwap = d;
+    }
+    out.innerHTML = fwdReplayTable('调换前', c0, a0) +
+      fwdReplayTable('调换评审席号后', c1, a1) +
+      '<p class="muted">席号映射（原→新）：' + perm.map(function (o, n) { return 'J' + ('0' + (o + 1)).slice(-2) + '→J' + ('0' + (n + 1)).slice(-2); }).join(' ') +
+      '；同一评委调换前后收件率最大相差 ' + maxSwap.toFixed(3) + ' pp。</p>';
+  }
+
+  function renderInboxPanel() {
+    var chipsHost = document.getElementById('inboxJudgeChips');
+    var chips = '';
+    for (var k = 0; k < BD.JUDGE_COUNT; k++) {
+      chips += '<button type="button" class="chip' + (k === fwdInboxJudge ? ' sel' : '') + '" data-k="' + k + '">' + judgeTag(k) +
+        ' <span class="muted">' + (desk.inbox[k] ? desk.inbox[k].length : 0) + '</span></button>';
+    }
+    chipsHost.innerHTML = chips;
+    Array.prototype.forEach.call(chipsHost.querySelectorAll('.chip'), function (chip) {
+      chip.onclick = function () {
+        fwdInboxJudge = parseInt(chip.getAttribute('data-k'), 10);
+        renderInboxPanel();
+      };
+    });
+    var host = document.getElementById('inboxList');
+    var box = desk.inbox[fwdInboxJudge] || [];
+    if (!box.length) {
+      host.innerHTML = '<p class="muted">该评委收件箱为空。</p>';
+      return;
+    }
+    var html = '';
+    for (var i = box.length - 1; i >= 0; i--) {
+      var docId = box[i];
+      var doc = desk.docs[docId];
+      var v = BD.verifyDoc(desk, docId);
+      var views = doc.views.map(function (vw) {
+        return '<div class="view-item"><b>声音</b> ' + esc(vw.voice) + '<br><b>署名</b> ' + esc(vw.signature) +
+          '<br><b>附件</b> ' + vw.attachments.map(function (a) { return '<span class="att">' + esc(a) + '</span>'; }).join('') + '</div>';
+      }).join('');
+      html += '<div class="doc-card"><div class="row"><b>签件 D' + ('00000' + doc.id).slice(-5) + '</b>' +
+        '<span class="muted">' + esc(doc.caseId) + ' · ' + esc(doc.operator) + ' · 台账序号 #' + doc.tick + '</span>' +
+        '<span style="color:' + (v.ok ? 'var(--ok)' : 'var(--bad)') + '">' + (v.ok ? '✓ 核回原样一致' : '✗ ' + esc(v.message)) + '</span></div>' +
+        views +
+        '<div class="hash">内容指纹 ' + doc.hash + ' · 台账链 ' + desk.ledger[docId].chain + ' · 签发时本案回避 ' +
+        (doc.recusalSnapshot.length ? doc.recusalSnapshot.map(function (r) { return 'J' + ('0' + (r + 1)).slice(-2); }).join('、') : '无') + '</div></div>';
+    }
+    host.innerHTML = html;
+  }
+
   /* ---------- 路由 ---------- */
 
   function render() {
@@ -703,6 +1028,7 @@
     });
     if (name === 'batch') renderBatch();
     else if (name === 'judges') renderJudges(parts[1]);
+    else if (name === 'forward') renderForward();
     else renderSingle();
   }
 
